@@ -1,22 +1,15 @@
-"""ROS 2 node wrapping the stair-climbing state machine.
-
-Subscribes to the existing BR sensor topics and publishes only the existing
-control topics (``/ares/br/chassis/vel`` and ``/ares/br/joint{1..4}/cmd_pos``).
-No new topics or services are created.
-
-Only standard message types are used, so this personal package has no
-dependency on ares_sim2027_mujoco.
-"""
+"""ROS 2 adapter for the BR climb controller."""
 
 from __future__ import annotations
 
 import math
+from dataclasses import fields
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.parameter import Parameter
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import Imu, JointState
+from sensor_msgs.msg import JointState
 from std_msgs.msg import Float32MultiArray, Float64, UInt8MultiArray
 
 from ares_stair_climb.fsm import (
@@ -28,13 +21,12 @@ from ares_stair_climb.fsm import (
 
 BT08M_TOPIC = "/ares/br/bt08m/distance"
 PHOTOGATE_TOPIC = "/ares/br/photogate"
-IMU_TOPIC = "/ares/br/d435i/imu"
 ODOM_TOPIC = "/ares/br/chassis/odom"
 JOINT_STATES_TOPIC = "/ares/br/joint/states"
 CHASSIS_VEL_TOPIC = "/ares/br/chassis/vel"
 
 LEG_JOINT_NAMES = ("joint1", "joint2", "joint3", "joint4")
-LEG_CMD_TOPICS = tuple(f"/ares/br/{name}/cmd_pos" for name in LEG_JOINT_NAMES)
+EXTENSION_JOINT = "joint13"
 
 RATE_HZ = 50.0
 
@@ -55,11 +47,12 @@ class StairClimbNode(Node):
         self.fsm = StairClimbFSM(params)
 
         self._leg_command = None  # currently published (ramped) leg targets
+        self.extension = None
+        self.extension_command = None
 
         # Latest sensor values (None until first message).
         self.bt08m = None
         self.photogate = None
-        self.imu = None
         self.odom = None
         self.joint_positions = None
 
@@ -73,33 +66,10 @@ class StairClimbNode(Node):
     # Parameters
     # ------------------------------------------------------------------ #
     def _read_params(self) -> FsmParams:
-        p = FsmParams()
-        mapping = {
-            "entry_x": "entry_x",
-            "entry_y": "entry_y",
-            "lane_y": "lane_y",
-            "entry_yaw": "entry_yaw",
-            "approach_yaw": "approach_yaw",
-            "waypoint_tol": "waypoint_tol",
-            "yaw_tol": "yaw_tol",
-            "entry_speed": "entry_speed",
-            "rotate_speed": "rotate_speed",
-            "bt08m_approach_threshold": "bt08m_approach_threshold",
-            "climb_speed": "climb_speed",
-            "step4_speed": "step4_speed",
-            "final_margin": "final_margin",
-            "lift_height": "lift_height",
-            "step_height": "step_height",
-            "leg_rate": "leg_rate",
-            "leg_tol": "leg_tol",
-            "max_tilt": "max_tilt",
-            "move_timeout": "move_timeout",
-        }
-        for name, attr in mapping.items():
-            default = getattr(p, attr)
-            self.declare_parameter(name, default)
-            setattr(p, attr, self.get_parameter(name).value)
-        return p
+        return FsmParams(**{
+            field.name: self.declare_parameter(field.name, Parameter.Type.DOUBLE).value
+            for field in fields(FsmParams)
+        })
 
     # ------------------------------------------------------------------ #
     # Topics
@@ -107,7 +77,6 @@ class StairClimbNode(Node):
     def _create_subscriptions(self):
         self.create_subscription(Float32MultiArray, BT08M_TOPIC, self._on_bt08m, 1)
         self.create_subscription(UInt8MultiArray, PHOTOGATE_TOPIC, self._on_photogate, 1)
-        self.create_subscription(Imu, IMU_TOPIC, self._on_imu, qos_profile_sensor_data)
         self.create_subscription(Odometry, ODOM_TOPIC, self._on_odom, 1)
         self.create_subscription(JointState, JOINT_STATES_TOPIC, self._on_joint_states, 1)
 
@@ -118,10 +87,12 @@ class StairClimbNode(Node):
         topic = self.declare_parameter(
             "chassis_vel_topic", CHASSIS_VEL_TOPIC).value
         self.chassis_vel_pub = self.create_publisher(Float32MultiArray, topic, 1)
-        self.leg_pubs = [
-            self.create_publisher(Float64, leg_topic, 1)
-            for leg_topic in LEG_CMD_TOPICS
-        ]
+
+        def joint_publisher(name):
+            return self.create_publisher(Float64, f"/ares/br/{name}/cmd_pos", 1)
+
+        self.extension_pub = joint_publisher(EXTENSION_JOINT)
+        self.leg_pubs = [joint_publisher(name) for name in LEG_JOINT_NAMES]
 
     def _on_bt08m(self, msg):
         self.bt08m = list(msg.data)
@@ -129,21 +100,15 @@ class StairClimbNode(Node):
     def _on_photogate(self, msg):
         self.photogate = list(msg.data)
 
-    def _on_imu(self, msg):
-        self.imu = msg
 
     def _on_odom(self, msg):
         self.odom = msg
 
     def _on_joint_states(self, msg):
-        positions = [float("nan")] * 4
-        for i, name in enumerate(LEG_JOINT_NAMES):
-            try:
-                idx = msg.name.index(name)
-                positions[i] = msg.position[idx]
-            except ValueError:
-                continue
-        self.joint_positions = positions
+        positions = dict(zip(msg.name, msg.position))
+        self.extension = positions.get(EXTENSION_JOINT)
+        if all(name in positions for name in LEG_JOINT_NAMES):
+            self.joint_positions = [positions[name] for name in LEG_JOINT_NAMES]
 
     # ------------------------------------------------------------------ #
     # Control loop
@@ -156,6 +121,12 @@ class StairClimbNode(Node):
         obs = self._build_observation()
         cmd = self.fsm.update(obs)
 
+        if cmd.extension_target is not None and self.extension is not None and math.isfinite(self.extension):
+            if self.extension_command is None:
+                self.extension_command = self.extension
+            self.extension_command = ramp_towards(
+                [self.extension_command], [cmd.extension_target], self.fsm.p.leg_rate / RATE_HZ)[0]
+            self.extension_pub.publish(Float64(data=float(self.extension_command)))
         if cmd.chassis_vel is not None:
             self._publish_chassis_vel(cmd.chassis_vel)
         if cmd.leg_targets is not None:
@@ -196,6 +167,7 @@ class StairClimbNode(Node):
             bt08m=self.bt08m,
             photogate=self.photogate,
             leg_positions=self.joint_positions,
+            extension=self.extension,
             time=self.get_clock().now().nanoseconds / 1e9,
         )
         if self.odom is not None:

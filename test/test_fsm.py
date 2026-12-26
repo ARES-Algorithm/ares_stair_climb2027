@@ -1,6 +1,9 @@
 """Unit tests for the upper-platform (L2) ROS-free state machine."""
 
 import math
+from pathlib import Path
+
+import yaml
 
 import pytest
 
@@ -12,6 +15,7 @@ from ares_stair_climb.fsm import (
     ENTRY_EAST,
     ENTRY_NORTH,
     FINAL,
+    EXTEND,
     LIFT,
     LEFT,
     RIGHT,
@@ -20,6 +24,12 @@ from ares_stair_climb.fsm import (
     StairClimbFSM,
     ramp_towards,
 )
+
+
+def _controller():
+    path = Path(__file__).resolve().parents[1] / "config" / "stair_climb.yaml"
+    params = yaml.safe_load(path.read_text())["ares_stair_climb"]["ros__parameters"]
+    return StairClimbFSM(FsmParams(**params))
 
 
 def _step_obs(**kw):
@@ -36,11 +46,11 @@ def _step_obs(**kw):
 
 
 def test_initial_state_is_entry_east():
-    assert StairClimbFSM().state == ENTRY_EAST
+    assert _controller().state == ENTRY_EAST
 
 
 def test_entry_east_drives_world_east_and_advances():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     cmd = fsm.update(_step_obs(x=-3.5))
     # yaw = pi: world +x is body -x.
     assert cmd.chassis_vel[0] == pytest.approx(-fsm.p.entry_speed, abs=1e-9)
@@ -51,7 +61,7 @@ def test_entry_east_drives_world_east_and_advances():
 
 
 def test_entry_north_drives_world_north_and_advances():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     fsm.state = ENTRY_NORTH
     cmd = fsm.update(_step_obs(y=-0.5))
     # yaw = pi: world +y is body -y.
@@ -61,7 +71,7 @@ def test_entry_north_drives_world_north_and_advances():
 
 
 def test_align_rotates_the_short_way_and_advances():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     fsm.state = ALIGN
     # pi -> pi/2 is clockwise: negative yaw rate.
     cmd = fsm.update(_step_obs(yaw=math.pi))
@@ -71,7 +81,7 @@ def test_align_rotates_the_short_way_and_advances():
 
 
 def test_approach_bt08m_triggers_lift():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     fsm.state = APPROACH
     cmd = fsm.update(_step_obs(bt08m=[4.0] * 8, time=1.0))
     assert fsm.state == APPROACH
@@ -82,31 +92,41 @@ def test_approach_bt08m_triggers_lift():
 
 
 def test_lift_commands_all_legs():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     fsm.state = LIFT
     cmd = fsm.update(_step_obs())
     assert cmd.leg_targets == [fsm.p.lift_height] * 4
     assert fsm.state == LIFT
     fsm.update(_step_obs(leg_positions=[fsm.p.lift_height] * 4))
+    assert fsm.state == EXTEND
+    obs = _step_obs(leg_positions=[fsm.p.lift_height] * 4)
+    for pos in (None, 0.0, -0.06):
+        obs.extension = pos
+        cmd = fsm.update(obs)
+        assert cmd.chassis_vel == (0.0, 0.0, 0.0)
+        assert cmd.leg_targets == [fsm.p.lift_height] * 4
+        assert cmd.extension_target == -0.09
+        assert fsm.state == EXTEND
+    obs.extension = -0.09
+    fsm.update(obs)
     assert fsm.state == RIGHT
 
 
 def test_right_legs_rise_to_platform_plane():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     fsm.state = RIGHT
     cmd = fsm.update(_step_obs(leg_positions=[fsm.p.lift_height] * 4))
     expected = [fsm.p.lift_height] * 4
     expected[0] = fsm.p.lift_height - fsm.p.step_height
     expected[3] = fsm.p.lift_height - fsm.p.step_height
     assert cmd.leg_targets == expected
-    # The right wheels rise while the robot creeps toward the platform.
-    assert cmd.chassis_vel == (0.0, -fsm.p.step4_speed, 0.0)
+    assert cmd.chassis_vel == (0.0, 0.0, 0.0)
     fsm.update(_step_obs(leg_positions=expected))
     assert fsm.state == CROSS
 
 
 def test_cross_left_photogate_confirms_crossing():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     fsm.state = CROSS
     cmd = fsm.update(_step_obs(photogate=[1, 1, 1, 1], time=1.0))
     assert fsm.state == CROSS
@@ -120,7 +140,7 @@ def test_cross_left_photogate_confirms_crossing():
 
 
 def test_left_legs_rise_to_platform_plane():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     fsm.state = LEFT
     cmd = fsm.update(_step_obs(leg_positions=[fsm.p.lift_height] * 4))
     expected = [fsm.p.lift_height - fsm.p.step_height] * 4
@@ -130,7 +150,7 @@ def test_left_legs_rise_to_platform_plane():
 
 
 def test_final_x_margin_finishes():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     fsm.state = FINAL
     fsm.update(_step_obs(photogate=[1, 0, 1, 0], time=1.0, x=0.0))
     assert fsm.state == FINAL
@@ -142,7 +162,7 @@ def test_final_x_margin_finishes():
 
 
 def test_world_velocity_conversion():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     vx, vy, _ = fsm._world_vel(_step_obs(yaw=math.pi), 0.25, 0.0)
     assert vx == pytest.approx(-0.25)
     assert vy == pytest.approx(0.0, abs=1e-9)
@@ -152,12 +172,14 @@ def test_world_velocity_conversion():
 
 
 def test_full_sequence_reaches_done():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     states_seen = []
     obs = _step_obs(time=0.0)
     for _ in range(1000):
         cmd = fsm.update(obs)
         states_seen.append(fsm.state)
+        if cmd.extension_target is not None:
+            obs.extension = cmd.extension_target
         if cmd.done:
             break
         if cmd.leg_targets is not None:
@@ -183,14 +205,14 @@ def test_full_sequence_reaches_done():
 
 
 def test_tilt_aborts():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     fsm.state = LIFT
     fsm.update(_step_obs(roll=0.6))
     assert fsm.state == "ABORT"
 
 
 def test_move_timeout_aborts():
-    fsm = StairClimbFSM()
+    fsm = _controller()
     fsm.state = APPROACH
     # No BT08M trigger for longer than the timeout -> ABORT.
     fsm.update(_step_obs(time=0.0))
@@ -204,19 +226,13 @@ def test_ramp_towards_rate_limits():
     assert ramp_towards([0.5, 0.5], [0.5, 0.5], 0.05) == [0.5, 0.5]
 
 
-def test_params_match_yaml():
-    """The YAML is the single source of truth: FsmParams defaults must match it."""
-    import yaml
-    from pathlib import Path
-
-    yaml_path = Path(__file__).resolve().parents[1] / "config" / "stair_climb.yaml"
-    declared = yaml.safe_load(yaml_path.read_text())["ares_stair_climb"]["ros__parameters"]
-
-    fsm = FsmParams()
-    for name in declared:
-        assert hasattr(fsm, name), f"YAML param '{name}' missing from FsmParams"
-        assert abs(getattr(fsm, name) - declared[name]) < 1e-9, (
-            f"FsmParams.{name}={getattr(fsm, name)} != YAML {declared[name]}"
-        )
-    for name in fsm.__dataclass_fields__:
-        assert name in declared, f"FsmParams.{name} missing from YAML"
+def test_missing_extension_feedback_aborts_without_retracting():
+    fsm = _controller()
+    fsm.state = EXTEND
+    obs = _step_obs(leg_positions=[fsm.p.lift_height] * 4)
+    fsm.update(obs)
+    obs.time = fsm.p.move_timeout + 1
+    cmd = fsm.update(obs)
+    assert fsm.state == "ABORT"
+    assert cmd.chassis_vel == (0.0, 0.0, 0.0)
+    assert cmd.extension_target is None

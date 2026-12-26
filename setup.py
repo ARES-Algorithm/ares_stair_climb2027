@@ -13,6 +13,7 @@ setup(
         ("share/" + package_name + "/launch", ["launch/stair_climb.launch.py"]),
     ],
     install_requires=["setuptools"],
+    tests_require=["pytest"],
     zip_safe=True,
     maintainer="minight-rain",
     maintainer_email="minight-rain@example.com",

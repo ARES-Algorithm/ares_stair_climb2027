@@ -8,17 +8,10 @@ Mission: after the red ramp the robot stops on the yellow transfer platform
   3. rotates to yaw +pi/2 (facing north, right side east),
   4. strafes east until the right BT08M beams see the L2 west face,
   5. extends all four legs to lift the chassis,
-  6. retracts the right legs (joint1 + joint4) while creeping east, so the
-     right wheels rise to the L2 plane (0.9 m),
+  6. extends joint13, then retracts the right legs with the base stopped,
   7. continues east until the left photogate is over the L2 edge,
   8. retracts the left legs (joint2 + joint3), then moves the final margin so
      the left wheels land on L2.
-
-The six-step core (lift, right legs, cross, left legs, final) is the same
-motion used for the lower stair; only the approach pose and the step height
-change.  The L2 platform is 3 x 3 m, so the left photogate (not the chassis
-centre) can be used as the "cross" criterion: the robot may move deep onto
-the platform before lifting the left wheels.
 
 Legs are ``joint1..4`` in the order ``[front-right, front-left, rear-left,
 rear-right]`` (see the BR ``CAD_TO_SIM`` mapping).  The lift is a vertical
@@ -45,6 +38,7 @@ ENTRY_NORTH = "ENTRY_NORTH"        # drive world +y to the L2 approach lane
 ALIGN = "ALIGN"                    # rotate in place to approach_yaw
 APPROACH = "APPROACH"              # strafe until the right BT08M sees the face
 LIFT = "LIFT"                      # extend all legs to lift the chassis
+EXTEND = "EXTEND"
 RIGHT = "RIGHT"                    # retract right legs -> wheels at L2 plane
 CROSS = "CROSS"                    # strafe until the left side is over L2
 LEFT = "LEFT"                      # retract left legs -> wheels at L2 plane
@@ -82,46 +76,26 @@ def ramp_towards(current: list, target: list, max_delta: float) -> list:
 
 @dataclass
 class FsmParams:
-    """Tunable parameters.
+    """Required parameters supplied by the ROS adapter or a test fixture."""
 
-    ``config/stair_climb.yaml`` is the single source of truth for operation;
-    these defaults are fallbacks for direct runs and unit tests and must
-    match the YAML (``test_fsm.py::test_params_match_yaml`` enforces this).
-    """
-    # Entry from the yellow transfer (robot stopped facing west, yaw = pi).
-    entry_x: float = -2.30                # world x after crossing the wall gap
-    entry_y: float = -1.05                # world y while crossing the gap
-    lane_y: float = 0.0                   # world y of the L2 approach lane
-    entry_yaw: float = math.pi            # heading while entering (west)
-    approach_yaw: float = math.pi / 2     # facing north, right side east
-    waypoint_tol: float = 0.05            # m; entry waypoint tolerance
-    yaw_tol: float = 0.08                 # rad; alignment tolerance
-    entry_speed: float = 0.25             # m/s; entry moves
-    rotate_speed: float = 0.8             # rad/s; alignment rotation
-
-    # Step detection (BT08M) and lateral motion.
-    bt08m_approach_threshold: float = 0.12  # m; approach trigger
-    climb_speed: float = 0.10             # m/s; lateral moves after the lift
-    step4_speed: float = 0.05             # m/s; slow creep while retracting the
-                                          # right legs
-    final_margin: float = 0.10            # m; extra travel in FINAL after the
-                                          # left photogate trips, so the left
-                                          # wheels themselves land on L2
-
-    # Leg geometry for the L2 step (0.30 m above L1).
-    lift_height: float = 0.36             # chassis lift above nominal, m
-    step_height: float = 0.34             # wheel plane above the current floor
-                                          # = 0.30 m step + 0.04 m clearance
-    leg_rate: float = 0.05                # m/s; max leg command speed (rate limit)
-    # The position servos sag under load (error = force / kp): ~0.01 m when
-    # holding the chassis, ~0.02 m on the two legs that briefly carry the
-    # whole chassis during a single-side wheel lift. The tolerance must cover
-    # that sag or the FSM never sees "reached".
-    leg_tol: float = 0.025                # leg position reached tolerance, m
-
-    # Safety.
-    max_tilt: float = 0.50                # rad; abort if roll/pitch exceed this
-    move_timeout: float = 30.0            # s; abort a sensor-driven move
+    entry_x: float
+    lane_y: float
+    approach_yaw: float
+    waypoint_tol: float
+    yaw_tol: float
+    entry_speed: float
+    rotate_speed: float
+    bt08m_approach_threshold: float
+    climb_speed: float
+    final_margin: float
+    lift_height: float
+    step_height: float
+    extension_target: float
+    extension_tol: float
+    leg_tol: float
+    leg_rate: float
+    max_tilt: float
+    move_timeout: float
 
 
 @dataclass
@@ -134,7 +108,8 @@ class Observation:
     roll: Optional[float] = None            # odom roll, rad
     pitch: Optional[float] = None           # odom pitch, rad
     leg_positions: Optional[list] = None    # 4 floats, qpos of joint1..4
-    time: float = 0.0                       # sim clock, s
+    time: float = 0.0
+    extension: Optional[float] = None                       # sim clock, s
 
 
 @dataclass
@@ -142,6 +117,7 @@ class Commands:
     chassis_vel: Optional[tuple] = None     # (vx, vy, wz) body frame
     leg_targets: Optional[list] = None      # 4 floats, qpos of joint1..4
     done: bool = False
+    extension_target: Optional[float] = None
 
 
 def _stop() -> Commands:
@@ -149,8 +125,8 @@ def _stop() -> Commands:
 
 
 class StairClimbFSM:
-    def __init__(self, params: Optional[FsmParams] = None):
-        self.p = params or FsmParams()
+    def __init__(self, params: FsmParams):
+        self.p = params
         self.state = ENTRY_EAST
         self._last_leg_targets: Optional[list] = None
         self._move_start: Optional[float] = None
@@ -279,7 +255,7 @@ class StairClimbFSM:
 
         targets = [self.p.lift_height] * 4
         if self._legs_reached(obs, targets):
-            self.state = RIGHT
+            self.state = EXTEND
             self._last_leg_targets = targets
             return Commands(chassis_vel=(0.0, 0.0, 0.0), leg_targets=targets)
         return self._legs(targets)
@@ -287,6 +263,17 @@ class StairClimbFSM:
     # ------------------------------------------------------------------ #
     # Right wheels up to the L2 plane
     # ------------------------------------------------------------------ #
+    def _state_extend(self, obs: Observation) -> Commands:
+        if self._safety_abort(obs) or self._move_timed_out(obs):
+            return _stop()
+        cmd = self._legs([self.p.lift_height] * 4)
+        cmd.extension_target = self.p.extension_target
+        if (obs.extension is not None and abs(obs.extension - cmd.extension_target) <= self.p.extension_tol
+                and self._legs_reached(obs, cmd.leg_targets)):
+            self._move_start = None
+            self.state = RIGHT
+        return cmd
+
     def _state_right(self, obs: Observation) -> Commands:
         if self._safety_abort(obs):
             return _stop()
@@ -301,11 +288,7 @@ class StairClimbFSM:
             self._last_leg_targets = targets
             return Commands(chassis_vel=(0.0, 0.0, 0.0), leg_targets=targets)
 
-        # Retract the right legs while creeping toward the step: the lifted
-        # wheels reach the L2 plane early, so the platform takes part of the
-        # load and the left support wheels stay planted.
-        return Commands(chassis_vel=(0.0, -self.p.step4_speed, 0.0),
-                        leg_targets=targets)
+        return self._legs(targets)
 
     # ------------------------------------------------------------------ #
     # Strafe until the left side is over L2 (platform is deep enough)
